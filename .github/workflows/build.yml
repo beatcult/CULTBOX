@@ -46,7 +46,7 @@ jobs:
           sh tests/run_host.sh tests/pan.txt | tail -2
       - name: Engine unit tests
         run: |
-          for t in drum seq fxc arp; do
+          for t in drum seq fxc arp smooth; do
             gcc -O2 -Wall -o build/${t}_test tests/${t}_test.c -lm
             build/${t}_test | tail -3
           done

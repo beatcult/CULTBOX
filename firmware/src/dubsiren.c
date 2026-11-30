@@ -14,7 +14,8 @@ struct dubsiren_bank {
     float semis, target, bend;                  /* keyboard pitch in semitones from Tune (glided), bend */
     float ph, lfo_ph, env, s1, s2;
     /* derived */
-    float tune, rate, depth, cutoff, k, sweep, glide, rel, level;
+    float tune, rate, depth, sweep, glide, rel, level;
+    float cut_t, cut_s, res_t, res_s, sm_k;        /* cutoff (octaves above 100 Hz) and reso: derive sets the targets, the renderer glides to them */
     uint8_t shape, tunemode, hold;
     float vint, vd, vc, vtd, vtc;                  /* vintage: the pitch and the filter wander */
     uint32_t rng, nch;
@@ -98,8 +99,9 @@ static void ds_derive(dubsiren_bank_t *b)
     b->tune = 30.0f * ds_exp2(p[SIREN_TUNE] * (1.0f / 127.0f) * 8.2288f);            /* 30 Hz .. 9 kHz */
     b->rate = 0.1f * ds_exp2(p[SIREN_RATE] * (1.0f / 127.0f) * 8.4512f);             /* 0.1 .. 35 Hz */
     b->depth = p[SIREN_DEPTH] * (1.0f / 127.0f);                                      /* 1.0 = +-2 octaves */
-    b->cutoff = 100.0f * ds_exp2(p[SIREN_CUTOFF] * (1.0f / 127.0f) * 7.3219f);        /* 100 Hz .. 16 kHz */
-    b->k = 1.0f / (0.5f + p[SIREN_RESO] * (1.0f / 127.0f) * 19.5f);                    /* Q 0.5 .. 20 */
+    b->cut_t = p[SIREN_CUTOFF] * (1.0f / 127.0f) * 7.3219f;                           /* 100 Hz .. 16 kHz */
+    b->res_t = p[SIREN_RESO] * (1.0f / 127.0f);                                       /* Q 0.5 .. 20 */
+    b->sm_k = 1.0f - ds_exp(-(float)DS_CHUNK / (DS_SR * 0.017f));                     /* the knobs glide with a time constant of about 17 ms */
     u = (p[SIREN_SWEEP] - 64) * (1.0f / 63.5f);
     b->sweep = ds_abs(u) < 0.03f ? 0.0f : ds_clamp(u, -1.0f, 1.0f);
     b->tunemode = p[SIREN_SWEEPMODE] != 0;
@@ -110,6 +112,13 @@ static void ds_derive(dubsiren_bank_t *b)
     b->level = p[SIREN_VOLUME] * (1.0f / 127.0f) * 0.30f * DS_Q23;
     b->hold = p[SIREN_HOLD] != 0;
 }
+/* one step of a glide: a one-pole, settling exactly (no endless tail) */
+static inline void ds_smooth(float *s, float t, float k)
+{
+    float d = t - *s;
+    *s = ds_abs(d) < 1e-5f ? t : *s + d * k;
+}
+static void ds_snap(dubsiren_bank_t *b) { b->cut_s = b->cut_t; b->res_s = b->res_t; }   /* an idle siren has not been gliding */
 
 static void ds_update(dubsiren_bank_t *b)
 {
@@ -117,7 +126,7 @@ static void ds_update(dubsiren_bank_t *b)
     if (b->nheld) b->target = (float)b->held[b->nheld - 1] - 60.0f;
     if (want && !b->gate) {
         if (!b->active) {                       /* from silence: start at the pitch, the LFO from its start */
-            b->semis = b->target; b->lfo_ph = 0.0f; b->ph = 0.0f; b->env = 0.0f; b->s1 = b->s2 = 0.0f;
+            b->semis = b->target; b->lfo_ph = 0.0f; b->ph = 0.0f; b->env = 0.0f; b->s1 = b->s2 = 0.0f; ds_snap(b);
         }
         b->active = 1;
     }
@@ -131,6 +140,7 @@ void dubsiren_init(dubsiren_bank_t *b)
     b->rng = 0x1F123BB5u;
     if (!ds_tbl_ready) ds_make_tables();
     ds_derive(b);
+    ds_snap(b);
 }
 void dubsiren_panic(dubsiren_bank_t *b) { b->nheld = 0; b->gate = 0; b->active = 0; b->env = 0.0f; b->s1 = b->s2 = 0.0f; }
 void dubsiren_set(dubsiren_bank_t *b, unsigned parameter, unsigned value)
@@ -190,8 +200,10 @@ unsigned dubsiren_render(dubsiren_bank_t *b, int32_t *out)
         float oct = (b->semis + b->bend + (b->tunemode ? b->sweep : 0.0f)) * (1.0f / 12.0f) + lfo * depth * 2.0f + vpit;
         float f = ds_clamp(b->tune * ds_exp2(oct), 20.0f, 12000.0f);
         float inc = f * (1.0f / DS_SR);
-        float fc = ds_clamp(b->cutoff * ds_exp2(b->sweep * 1.5849625f + vcut), 40.0f, 16000.0f);   /* x3 per full sweep */
-        float g = ds_warp(fc), k = b->k, h = 1.0f / (1.0f + k * g + g * g);
+        ds_smooth(&b->cut_s, b->cut_t, b->sm_k); ds_smooth(&b->res_s, b->res_t, b->sm_k);
+        float fc = ds_clamp(100.0f * ds_exp2(b->cut_s) * ds_exp2(b->sweep * 1.5849625f + vcut), 40.0f, 16000.0f);   /* x3 per full sweep */
+        float k = 1.0f / (0.5f + b->res_s * 19.5f);
+        float g = ds_warp(fc), h = 1.0f / (1.0f + k * g + g * g);
         /* the envelope: 5 ms attack, then the gate or an exponential release */
         float e0 = env;
         if (b->gate) { env += (float)DS_CHUNK / (0.005f * DS_SR); if (env > 1.0f) env = 1.0f; }
