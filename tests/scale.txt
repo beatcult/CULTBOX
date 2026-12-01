@@ -11,7 +11,8 @@
 820 shot
 900 keys 0x2
 1680 keys 0
-1920 btn 11
+1920 btn 11   # (the first SEQ press on PLVKS is the live roll)
+1940 btn 11   # the second: the step sequencer
 2000 btn 6
 2080 shot
 2160 enc 2 1

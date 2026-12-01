@@ -22,6 +22,10 @@
  *   DRUMS      keys 1-10 play the pads (OCT does not move them); MIDI notes are General MIDI drums (36 kick, 38 snare, 42/46 hats..).
  *              The pad grid shows hits; the PAD page tunes, shortens and levels the selected pad.
  *              KICK SUB page (GLO): a sine under the sampled kick (magic circle oscillator): level, tune 30-120 Hz, decay, pitch drop.
+ *   SEQ        (PLVKS) the first press is the live piano roll: REC is armed, the keys play and write notes (PLAY starts the loop; they land
+ *              on the nearest step). The roll shows the bar that plays, the notes in view, the keys that sound and a metronome along the top.
+ *              REC arms and disarms, HOME + REC clears the bar, OCT- OCT+ move the octave (the roll follows); SELECT turns the timing pages.
+ *              A second press is the step sequencer (below, white keys are the steps); a third leaves SEQ.
  *   SEQ        (DRUMS) the step sequencer. White keys are the 16 steps of the page, the selected pad's hits light up; tap a key:
  *              off, hit, accent. Black keys pick the pad. OCT- OCT+ move between pages of 16 steps (bars); SELECT turns the knob
  *              pages (TIMING: tempo, swing, length 16/32/48/64, rate 1/8 1/16 1/32; PATTERN: slot 1-16, sync, hit, accent).
@@ -322,6 +326,9 @@ static const char *const DR_TITLE[7] = {"PAD", "MIX", "KICK SUB", "BBD ECHO", "E
 static uint8_t sfpage;                           /* its page of knobs: 0 the notes, 1 chance, slide, delay */
 static int32_t stepedit = -1;                    /* SEQ: the step whose notes or hit the four knobs edit (hold a step, press EDIT), or -1 */
 static uint8_t seqmode, seqview, mixview = 1;   /* mixview: the mix page (the ALGORITHM dial's first stop) */
+static uint8_t roll;                             /* PLVKS in SEQ: 1 the live piano roll (the first SEQ press: REC armed, the keys play and write), 0 the step sequencer (the second press) */
+static int8_t roll_oct;                          /* the keys' octave (-2..2), copied from the settings each pass of the main loop: the roll's window follows it */
+static void end_roll(void) { if (roll) { roll = 0; rec_on = 0; } }    /* leaving the roll disarms its recording */
 static uint32_t mixpg;
                 /* SEQ mode (DRUMS only) and the page of 16 steps on show */
 static uint32_t seqpg;                           /* the knob page in SEQ mode */
@@ -401,6 +408,7 @@ static void load_preset(uint32_t i)             /* main loop, or MIDI program ch
     if (pe == 1u) for (p = FX2_P; p < FXS_P; p++) push(EV_PARAM, (uint8_t)p, val[p], 0);
     cur = i; modified = 0; ui_reset = 1; msg_until = 0;
     if (val[ENGINE_P] == 1u) seqmode = 0;       /* (the siren has no sequencer) */
+    if (val[ENGINE_P] != 0u) end_roll();        /* (the roll is the PLVKS's) */
     stepedit = -1;
 }
 static void say(const char *s, uint32_t ms)
@@ -982,6 +990,71 @@ static void draw_notegrid(void)                 /* SEQ on PLVKS: twelve note nam
     if (stepedit >= 0 && (uint32_t)stepedit / 16u == seqview) frame_col((uint32_t)stepedit % 16u);
     cv_blit(0, 60);
 }
+/* The live roll (PLVKS, the first SEQ press): a piano roll of the bar being played. A strip of piano keys down the left, 31 semitone rows
+ * (the window follows the octave, so the keys are always in view), 16 steps across, the notes as bars (length = width), the keys that sound lit
+ * in the strip and across their row. Along the top the metronome: a light runs over the steps, the beats are the wide ones, red while recording. */
+#define ROLL_ROWS 31u
+#define ROLL_X0 26
+#define ROLL_W 13
+static uint32_t roll_lo(void)                   /* the lowest note in view: two below the lowest key */
+{
+    int32_t lo = (int32_t)KEY0 + 12 * (int32_t)roll_oct - 2;
+    return (uint32_t)(lo < 0 ? 0 : lo > (int32_t)(127u - (ROLL_ROWS - 1u)) ? (int32_t)(127u - (ROLL_ROWS - 1u)) : lo);
+}
+static uint32_t held_sig(void)                  /* the notes that sound, for the screen to see when they change */
+{
+    const polivoks_bank_t *pb = (const polivoks_bank_t *)bank_store;
+    uint32_t i, n = pb->nheld, h = n;
+    for (i = 0; i < n && i < HELD_MAX; i++) h = h * 131u + pb->held[i] + 1u;
+    return h;
+}
+static void draw_roll(void)
+{
+    static const uint8_t BLK[12] = {0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0};   /* the black keys, from C */
+    const polivoks_bank_t *pb = (const polivoks_bank_t *)bank_store;
+    const uint8_t *st = PAT;
+    uint32_t lo = roll_lo(), hi = lo + ROLL_ROWS - 1u, run = TK.q.run, pos = TK.q.pos, spb = steps_per_beat(&TK.q), c, r, i, nh = pb->nheld;
+    uint8_t hn[HELD_MAX];
+    for (i = 0; i < nh && i < HELD_MAX; i++) hn[i] = pb->held[i];
+    if (nh > HELD_MAX) nh = HELD_MAX;
+    cv_begin(240, 100, C_BLACK);
+    cv_rect(0, 0, 4, 4, rec_on ? RGB(255, 50, 40) : RGB(70, 12, 10));                      /* REC */
+    for (c = 0; c < 16u; c++) {                                                           /* the metronome */
+        uint32_t step = (uint32_t)seqview * 16u + c, beat = c % spb == 0u, now = run && step == pos;
+        uint16_t col = now ? (rec_on ? RGB(255, 60, 45) : RGB(255, 235, 170)) : c == 0u ? RGB(210, 160, 90) : beat ? RGB(150, 110, 60) : RGB(50, 32, 14);
+        cv_rect(ROLL_X0 + (int32_t)c * ROLL_W + (beat || now ? 0 : 4), 0, beat || now ? ROLL_W - 1 : 5, 4, col);
+    }
+    for (r = 0; r < ROLL_ROWS; r++) {                                                     /* the keys and the grid, a row a semitone, the top row the highest */
+        uint32_t n = hi - r, black = BLK[n % 12u], isc = n % 12u == 0u, lit = 0;
+        int32_t y = 6 + (int32_t)r * 3;
+        for (i = 0; i < nh; i++) if (hn[i] == n) lit = 1;
+        cv_rect(0, y, black ? 13 : 22, 2, lit ? C_ACC : black ? RGB(28, 26, 22) : isc ? C_CREAM : RGB(120, 114, 96));
+        for (c = 0; c < 16u; c++) {
+            uint32_t band = (c / spb) & 1u;
+            uint16_t col = black ? (band ? RGB(34, 20, 8) : RGB(26, 15, 6)) : (band ? RGB(52, 31, 12) : RGB(42, 25, 9));
+            if (isc) col = ui_mix(RGB(120, 80, 35), col, 5);
+            if (run && (uint32_t)seqview * 16u + c == pos) col = RGB(90, 58, 24);         /* the playhead */
+            if (lit) col = ui_mix(C_ACC, col, 4);
+            cv_rect(ROLL_X0 + (int32_t)c * ROLL_W, y, ROLL_W - 1, 2, col);
+        }
+    }
+    for (c = 0; c < 16u; c++) {                                                           /* the notes */
+        seq_note_t nt;
+        seq_note_get(st, (uint32_t)seqview * 16u + c, &nt);
+        if (!nt.on) continue;
+        for (i = 0; i < (nt.has2 ? 2u : 1u); i++) {
+            uint32_t nn = i ? nt.n2 : nt.n1, oc = nn / 12u, w = 3u + (uint32_t)nt.len * 10u / 15u, off = nn < lo || nn > hi;
+            uint32_t row = nn < lo ? ROLL_ROWS - 1u : nn > hi ? 0u : hi - nn;
+            uint16_t col = ui_mix(RGB(130, 70, 20), RGB(255, 235, 170), oc < 2u ? 0u : oc > 9u ? 16u : (oc - 2u) * 2u);
+            if (i) col = ui_mix(col, C_BLACK, 5u);
+            if (nt.chance < 15u) col = ui_mix(col, C_BLACK, 16u - (15u - nt.chance) * 8u / 15u);
+            if (off) col = ui_mix(col, C_BLACK, 7u);                                      /* out of view: held at the edge, dimmer */
+            cv_rect(ROLL_X0 + (int32_t)c * ROLL_W, 6 + (int32_t)row * 3, (int32_t)w, 3, col);
+            if (nt.slide && c > 0u) cv_rect(ROLL_X0 + (int32_t)c * ROLL_W - 2, 7 + (int32_t)row * 3, 2, 1, col);
+        }
+    }
+    cv_blit(0, 60);
+}
 static void draw_stepmap(void)                  /* SEQ, browsing: a dot a step (8 x 8, so a bar is two rows), the pattern's own lit, the cursor ringed */
 {
     uint32_t i, pd, n = 16u * (val[sqi(SEQ_LEN)] + 1u), run = TK.q.run, pos = TK.q.pos, cur = (uint32_t)stepedit, drums = bank_kind == SEQ_KIND_DRUMS, sv, other;
@@ -1076,11 +1149,12 @@ static void draw_header(unsigned page, uint32_t lamp)
 {
     uint32_t en = engine_val(), n = seqmode ? val[sqi(SEQ_LEN)] + 1u : npage(), i, vw = seqmode ? seqview : page, pp = TK.q.run ? TK.q.pos / 16u : 99u;
     char tt[16] = "STEP ";
-    const char *name = seqmode ? "SEQ" : ENGINE_NAMES[en], *title = page_title(page);
+    const char *name = seqmode ? (en == 0u ? (roll ? "ROLL" : "STEP") : "SEQ") : ENGINE_NAMES[en], *title = page_title(page);
     if (seqmode && stepedit >= 0) { uint32_t o = 5; put_num(tt + 5, (uint32_t)stepedit + 1u); while (tt[o]) o++; tt[o++] = ' '; tt[o++] = (char)('1' + sfpage); tt[o++] = '/'; tt[o++] = '2'; tt[o] = 0; title = tt; }
     uint16_t c_name = en == 2u ? C_DR : en ? C_PH3 : C_CREAM, c_title = en == 2u ? C_DRL : en ? C_PH2 : C_CREAM_DIM;
     uint16_t c_on = en == 2u ? C_WHITE : en ? C_PH4 : C_ACC, c_off = en == 2u ? C_DRD : en ? C_PH1 : C_LEGEND;
     int32_t x, w;
+    if (seqmode && en == 0u) c_name = roll ? (rec_on ? RGB(255, 110, 90) : C_CREAM) : C_ACC;   /* the roll: red while it records; the step sequencer: amber */
     cv_begin(240, 40, C_BLACK);
     cv_text(8, 2, &FONT_L, name, c_name);
     w = text_w(&FONT_L, name);
@@ -1114,6 +1188,13 @@ static void draw_preset(void)
     if (seqmode) {                                               /* SEQ: the pattern, the pad, the page */
         uint32_t o = 0;
         const char *nm = engine_val() == 2u ? drums_names[val[DSEL_P]] : "NOTES";
+        char rg[12];
+        if (roll) {                                              /* the roll: the notes in view, C3-G5 */
+            uint32_t l = roll_lo(), q;
+            note_str(rg, l); q = 0; while (rg[q]) q++;
+            rg[q++] = '-'; note_str(rg + q, l + ROLL_ROWS - 1u);
+            nm = rg;
+        }
         t[o++] = 'P'; put_num(t + o, cur_pat() + 1u); while (t[o]) o++;
         t[o++] = ' '; t[o++] = ' ';
         while (*nm) t[o++] = *nm++;
@@ -1416,6 +1497,7 @@ static void app_step(void)                      /* one pass of the main loop (on
         SECTION = sections();
         int32_t oct = (int8_t)set.oct, e;
         uint32_t base = (uint32_t)((int32_t)KEY0 + 12 * oct);
+        roll_oct = (int8_t)oct;
         platform_poll();
 
         keys = fm1_in.notes;
@@ -1423,7 +1505,7 @@ static void app_step(void)                      /* one pass of the main loop (on
         up = prev & ~keys;
         prev = keys;
         for (k = 0; k < 27u; k++) {
-            if (down >> k & 1u && seqmode) {         /* SEQ: white keys are steps (a tap on release), black keys pick the pad */
+            if (down >> k & 1u && seqmode && !roll) {         /* SEQ: white keys are steps (a tap on release), black keys pick the pad (in the roll the keys just play, and write) */
                 if (KEY_STEP[k] >= 0) {
                     held_k = (uint8_t)k; step_used = 0;
                     if (stepedit >= 0) {                                  /* browsing: a key moves the cursor; the key at the cursor again switches the step */
@@ -1453,7 +1535,7 @@ static void app_step(void)                      /* one pass of the main loop (on
 
         b = fm1_input_edges(&rel);
         home = fm1_in.buttons >> BTN_HOME & 1u;
-        if (seqmode) {                             /* SEQ: OCT- OCT+ turn the page of 16 steps */
+        if (seqmode && !roll) {                    /* SEQ: OCT- OCT+ turn the page of 16 steps (in the roll they are the octave, as ever) */
             if (stepedit >= 0) {                                         /* browsing: OCT- the notes' page of knobs, OCT+ the second (chance, slide, delay) */
                 if (b & (1u << BTN_OCT_DOWN)) { sfpage = 0; ui_reset = 1; pat_ver++; }
                 if (b & (1u << BTN_OCT_UP)) { sfpage = 1; ui_reset = 1; pat_ver++; }
@@ -1462,7 +1544,7 @@ static void app_step(void)                      /* one pass of the main loop (on
                 if (b & (1u << BTN_OCT_UP) && seqview < val[sqi(SEQ_LEN)]) { seqview++; pat_ver++; }
             }
         } else if (b & (1u << BTN_OCT_DOWN) && oct > -2) { set.oct = (uint8_t)(oct - 1); dirty = 1; t_change = fm1_ms; }
-        if (!seqmode && b & (1u << BTN_OCT_UP) && oct < 2) { set.oct = (uint8_t)(oct + 1); dirty = 1; t_change = fm1_ms; }
+        if ((!seqmode || roll) && b & (1u << BTN_OCT_UP) && oct < 2) { set.oct = (uint8_t)(oct + 1); dirty = 1; t_change = fm1_ms; }
         if ((e = fm1_enc_take(ENC_ALGORITHM)) != 0) {
             if (fm1_in.buttons >> BTN_PLAY & 1u) {         /* PLAY held: the MIDI channel, OMNI or 1..16 */
                 int32_t c = (int32_t)set.ch + (e > 0 ? 1 : -1);
@@ -1479,7 +1561,7 @@ static void app_step(void)                      /* one pass of the main loop (on
                     mixview = nd == 0;
                     if (!mixview) set_param(ENGINE_P, DIAL_ENG[nd]);
                     nheld[0] = nheld[1] = nheld[2] = nheld[3] = 0;
-                    seqmode = 0; stepedit = -1; held_k = 255u; mixpg = 0; page = 0; set.page = 0; ui_reset = 1; dirty = 1; t_change = fm1_ms;
+                    seqmode = 0; end_roll(); stepedit = -1; held_k = 255u; mixpg = 0; page = 0; set.page = 0; ui_reset = 1; dirty = 1; t_change = fm1_ms;
                     page_drawn = ~0u; mix_sig = ~0u; status_drawn = ~0u; dsp_drawn = ~0u;
                     SECTION = sections();
                 }
@@ -1559,7 +1641,7 @@ static void app_step(void)                      /* one pass of the main loop (on
                 set.page = (uint8_t)page;
                 dirty = 1; t_change = fm1_ms;
             }
-        if (seqmode && b & (1u << BTN_EDIT)) {     /* EDIT: hold a step and press it for that step's four knobs; again to leave */
+        if (seqmode && !roll && b & (1u << BTN_EDIT)) {     /* EDIT: hold a step and press it for that step's four knobs; again to leave */
             if (stepedit >= 0) { stepedit = -1; pat_ver++; }
             else { browse_to(held_k != 255u && KEY_STEP[held_k] >= 0 ? (uint32_t)seqview * 16u + (uint32_t)KEY_STEP[held_k] : (uint32_t)seqview * 16u, 0); step_used = 1; }
         }
@@ -1570,7 +1652,12 @@ static void app_step(void)                      /* one pass of the main loop (on
             else if (seqmode && home) {                                   /* HOME + SEQ: clear the pattern */
                 seq_clear(PAT); stepedit = -1;
                 touch_pat(); say("PATTERN CLEARED", 1500);
-            } else if (engine_val() != 1u) { seqmode = !seqmode; stepedit = -1; held_k = 255u; seqpg = 0; page = 0; seqview = 0; page_drawn = ~0u; pat_ver++; }
+            } else if (engine_val() != 1u) {
+                if (engine_val() == 0u && !seqmode) { seqmode = 1; roll = 1; rec_on = 1; say("REC ARMED: PRESS PLAY", 2000); }   /* PLVKS: SEQ, the live roll; SEQ again, the step sequencer; SEQ again, out */
+                else if (roll) { end_roll(); say("STEP SEQUENCER", 1200); }
+                else { seqmode = !seqmode; if (!seqmode) msg_until = 0; }
+                stepedit = -1; held_k = 255u; seqpg = 0; page = 0; seqview = 0; page_drawn = ~0u; pat_ver++;
+            }
             else say("SEQ: PLVKS OR DRUMS", 1200);
         }
         if (b & (1u << BTN_ARP) && !home) {                              /* ARP: off, on, latch (HOME + ARP in SEQ copies a bar instead) */
@@ -1579,9 +1666,10 @@ static void app_step(void)                      /* one pass of the main loop (on
             say(v == 0u ? "ARP OFF" : v == 1u ? "ARP ON" : "ARP LATCH", 1200);
             dirty = 1; t_change = fm1_ms;
         }
-        if (b & (1u << BTN_REC) && !seqmode) {                           /* REC (outside SEQ): arm it; the PLVKS keys and arpeggio are written into the pattern as it plays */
+        if (b & (1u << BTN_REC) && (!seqmode || roll) && !(roll && home)) {   /* REC (outside SEQ, and in the roll): arm it; the PLVKS keys and arpeggio are written into the pattern as it plays */
             rec_on = !rec_on;
             say(rec_on ? "REC ARMED: PLAY, THEN KEYS" : "REC OFF", 1500);
+            pat_ver++;
         }
         while (rec_t != rec_h) {                                         /* what the audio side heard while REC was armed: written into the PLVKS pattern */
             static uint32_t rec_step = 999u, rec_ms;
@@ -1600,7 +1688,7 @@ static void app_step(void)                      /* one pass of the main loop (on
             if (!play_mod) push(EV_SEQ, trk[0].q.run ? SEQ_STOP : SEQ_START, 0, 0);
             play_mod = 0;
         }
-        if (seqmode && b & (1u << BTN_REC)) {     /* REC: clear the selected pad's row (PLVKS: this bar's notes) */
+        if (seqmode && b & (1u << BTN_REC) && (!roll || home)) {     /* REC: clear the selected pad's row (PLVKS: this bar's notes; in the roll REC arms, so HOME + REC clears the bar) */
             if (bank_kind == SEQ_KIND_DRUMS) { for (k = 0; k < SEQ_STEPS; k++) seq_put(PAT, k, val[DSEL_P], 0); say("ROW CLEARED", 1200); }
             else {
                 for (k = 0; k < 16u; k++) { seq_note_t r; seq_note_get(PAT, (uint32_t)seqview * 16u + k, &r); r.on = 0; seq_note_put(PAT, (uint32_t)seqview * 16u + k, &r); }
@@ -1610,7 +1698,7 @@ static void app_step(void)                      /* one pass of the main loop (on
         }
         /* HOME: a tap goes back to the mix page (the ALGORITHM dial's first stop); held with SEQ, ARP or SAVE it is the pattern chords;
          * held for a second and a half (not in SEQ) every value of the selected track goes back to the starting sound */
-        if (b & (1u << BTN_HOME)) { home_t = fm1_ms; home_used = 0; if (seqmode) say("+SEQ CLEAR +ARP COPY +SAVE", 3000); }
+        if (b & (1u << BTN_HOME)) { home_t = fm1_ms; home_used = 0; if (seqmode) say(roll ? "+SEQ CLEAR +REC BAR +ARP COPY" : "+SEQ CLEAR +ARP COPY +SAVE", 3000); }
         else if (home && b) home_used = 1;                               /* another button came while it was held: a chord */
         if (home && !home_used && !seqmode && !mixview && fm1_ms - home_t > 1500u) {
             home_used = 1;
@@ -1622,7 +1710,7 @@ static void app_step(void)                      /* one pass of the main loop (on
         }
         if (rel & (1u << BTN_HOME) && !home_used && !mixview) {          /* a tap: to the mix page */
             mixview = 1; nheld[0] = nheld[1] = nheld[2] = nheld[3] = 0;
-            seqmode = 0; stepedit = -1; held_k = 255u; mixpg = 0; page = 0; set.page = 0; ui_reset = 1; dirty = 1; t_change = fm1_ms;
+            seqmode = 0; end_roll(); stepedit = -1; held_k = 255u; mixpg = 0; page = 0; set.page = 0; ui_reset = 1; dirty = 1; t_change = fm1_ms;
             page_drawn = ~0u; mix_sig = ~0u; status_drawn = ~0u; dsp_drawn = ~0u; msg_until = 0;
             SECTION = sections();
         }
@@ -1637,7 +1725,7 @@ static void app_step(void)                      /* one pass of the main loop (on
 
         for (k = 0; k < 27u; k++) {
             uint32_t on = keys >> k & 1u;
-            if (seqmode) {                                   /* SEQ: the selected pad's steps; the playhead flips its key; black keys: the pad */
+            if (seqmode && !roll) {                          /* SEQ: the selected pad's steps; the playhead flips its key; black keys: the pad (in the roll a key lights while it is held) */
                 if (KEY_STEP[k] >= 0) {
                     uint32_t step = (uint32_t)seqview * 16u + (uint32_t)KEY_STEP[k];
                     if (bank_kind == SEQ_KIND_DRUMS) on = seq_get(PAT, step, val[DSEL_P]) != 0;
@@ -1650,8 +1738,8 @@ static void app_step(void)                      /* one pass of the main loop (on
         }
         for (k = 0; k < NSECTION; k++)
             fm1_led_key(SECTION[k].btn, !seqmode && !mixview && page >= SECTION[k].first && page < SECTION[k].first + SECTION[k].count);
-        fm1_led_key(BTN_OCT_DOWN, seqmode ? stepedit >= 0 && sfpage == 0 : oct < 0);
-        fm1_led_key(BTN_OCT_UP, seqmode ? stepedit >= 0 && sfpage == 1 : oct > 0);
+        fm1_led_key(BTN_OCT_DOWN, seqmode && !roll ? stepedit >= 0 && sfpage == 0 : oct < 0);
+        fm1_led_key(BTN_OCT_UP, seqmode && !roll ? stepedit >= 0 && sfpage == 1 : oct > 0);
         fm1_led_key(BTN_ARP, val[AR_P] != 0u);
         fm1_led_key(BTN_REC, rec_on != 0u);
         fm1_led_key(BTN_SEQ, seqmode);
@@ -1669,10 +1757,12 @@ static void app_step(void)                      /* one pass of the main loop (on
             if (last_pos != SEQ_NONE) for (k = 0; k < DRUMS_NPAD; k++) if (seq_get(PAT, last_pos, k)) padhit[k] = 8;
         } else if (!TK.q.run) last_pos = 255u;
         if (seqmode) {                      /* the step grid and its page marks */
-            uint32_t gs = pat_ver * 1000003u ^ (uint32_t)(stepedit + 1) * 65537u ^ (uint32_t)sfpage * 7u ^ bank_kind * 977u ^ (uint32_t)seqview * 7919u ^ val[DSEL_P] * 104729u ^ (TK.q.run ? ((uint32_t)TK.q.pos + 1u) * 31u : 0u);
-            uint32_t hs = 1u | (uint32_t)sfpage << 24 | (uint32_t)seqview << 1 | val[sqi(SEQ_LEN)] << 4 | (TK.q.run ? ((uint32_t)TK.q.pos / 16u + 1u) << 8 : 0u) | (uint32_t)(stepedit + 1) << 16;
+            if (roll && TK.q.run && TK.q.pos != SEQ_NONE && TK.q.pos / 16u <= val[sqi(SEQ_LEN)]) seqview = (uint8_t)(TK.q.pos / 16u);   /* the roll shows the bar that is playing */
+            uint32_t gs = pat_ver * 1000003u ^ (uint32_t)(stepedit + 1) * 65537u ^ (uint32_t)sfpage * 7u ^ bank_kind * 977u ^ (uint32_t)seqview * 7919u ^ val[DSEL_P] * 104729u ^ (TK.q.run ? ((uint32_t)TK.q.pos + 1u) * 31u : 0u)
+                        ^ (roll ? 0x9E3779B1u ^ held_sig() * 2654435761u ^ (uint32_t)(oct + 2) * 40503u ^ (uint32_t)rec_on * 4099u : 0u);
+            uint32_t hs = 1u | (uint32_t)sfpage << 24 | (uint32_t)seqview << 1 | val[sqi(SEQ_LEN)] << 4 | (TK.q.run ? ((uint32_t)TK.q.pos / 16u + 1u) << 8 : 0u) | (uint32_t)(stepedit + 1) << 16 | (uint32_t)roll << 25 | (uint32_t)(rec_on != 0u) << 26;
             if (page == page_drawn && hs != hsig) { hsig = hs; draw_header(page, 0); }
-            if (page == page_drawn && gs != gsig) { gsig = gs; if (stepedit >= 0) draw_stepmap(); else if (engine_val() == 2u) draw_stepgrid(); else draw_notegrid(); }
+            if (page == page_drawn && gs != gsig) { gsig = gs; if (stepedit >= 0) draw_stepmap(); else if (engine_val() == 2u) draw_stepgrid(); else if (roll) draw_roll(); else draw_notegrid(); }
         } else if (engine_val() == 2u) {                           /* the pad grid: a hit fades over about 0.3 s */
             uint32_t sig = val[DSEL_P], any = 0;
             for (k = 0; k < DRUMS_NPAD; k++) { sig = sig * 9u + padhit[k]; any |= padhit[k]; }
@@ -1686,7 +1776,7 @@ static void app_step(void)                      /* one pass of the main loop (on
             sw = (sw + 2u + (uint32_t)val[SIREN_P + SIREN_RATE] * 10u / 127u) % 360u;
             draw_radar(sw);
         }
-        if ((st = cur | modified << 8 | (fm1_ms < msg_until ? 1u << 9 : 0u) | engine_val() << 10 | (uint32_t)seqmode << 12 | (uint32_t)seqview << 13 | val[DSEL_P] << 15 | cur_pat() << 19 | (msg_n & 15u) << 24) != pl_sig) { pl_sig = st; draw_preset(); }
+        if ((st = cur | modified << 8 | (fm1_ms < msg_until ? 1u << 9 : 0u) | engine_val() << 10 | (uint32_t)seqmode << 12 | (uint32_t)seqview << 13 | val[DSEL_P] << 15 | cur_pat() << 19 | (msg_n & 15u) << 24 | (uint32_t)roll << 28 | (uint32_t)(oct + 2) << 29) != pl_sig) { pl_sig = st; draw_preset(); }
         if (seqmode && stepedit >= 0) {
             for (k = 0; k < 4u; k++) { int32_t v, mn, mx; sf_get(k, &v, &mn, &mx); if (v != sfdrawn[k]) { sfdrawn[k] = v; sf_draw(k, v); } }
         } else

@@ -1,0 +1,29 @@
+# the live roll (PLVKS): SEQ opens it with REC armed; PLAY starts the loop; keys played in time land on the nearest steps and show on the roll;
+# REC disarms (a note played then is not written); HOME + REC clears the bar; a second SEQ is the step sequencer, a third leaves SEQ
+200 enc 1 1
+300 enc 1 1
+500 btn 11
+700 shot
+800 btn 12
+1000 keys 0x1
+1100 keys 0
+1300 keys 0x10
+1400 keys 0
+1500 keys 0x4100
+1600 keys 0
+1700 shot
+2000 btn 13
+2050 keys 0x400
+2150 keys 0
+2200 btn 13
+2400 keys 0x4000000
+2500 keys 0
+2900 shot
+3000 btndown 8
+3050 btn 13
+3100 btnup 8
+3300 shot
+3400 btn 11
+3600 shot
+3700 btn 11
+3900 shot
