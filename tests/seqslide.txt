@@ -1,7 +1,8 @@
 # SEQ: chance, slide and delay on the second page of a step's knobs (PLVKS), chance on DRUMS
 200 enc 1 1
 400 enc 1 1
-600 btn 11
+600 btn 11   # (the first SEQ press on PLVKS is the live roll)
+620 btn 11   # the second: the step sequencer
 800 keys 0x1
 850 keys 0
 900 keys 0x4
