@@ -44,6 +44,8 @@ jobs:
         run: |
           sh tests/run_host.sh tests/polivoks.txt | tail -5
           sh tests/run_host.sh tests/pan.txt | tail -2
+          sh tests/run_host.sh tests/roll.txt | tail -2
+          python3 tests/roll_check.py
       - name: Engine unit tests
         run: |
           for t in drum seq fxc arp; do

@@ -9,7 +9,8 @@
 2500 btn 12
 2600 btn 10
 2650 btn 10
-2700 btn 11
+2700 btn 11   # (the first SEQ press on PLVKS is the live roll)
+2720 btn 11   # the second: the step sequencer
 2800 shot
 2900 btn 12
 6000 btn 12
