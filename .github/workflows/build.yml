@@ -48,7 +48,7 @@ jobs:
           python3 tests/roll_check.py
       - name: Engine unit tests
         run: |
-          for t in drum seq fxc arp; do
+          for t in drum seq fxc arp smooth; do
             gcc -O2 -Wall -o build/${t}_test tests/${t}_test.c -lm
             build/${t}_test | tail -3
           done

@@ -24,8 +24,10 @@ struct polivoks_bank {
     float lfo_phase, lfo_hold, lfo_smooth;
     int32_t bend;                        /* Q16 semitones */
     /* derived from pot[] */
-    float cutoff, k, envamt, glide, detune, ofs1, ofs2, lfo_inc, d1, d2, df, da;
-    float drive, bias, trim, l1, l2, ln, fm, slide_k;
+    float envamt, glide, detune, ofs1, ofs2, lfo_inc, d1, d2, df, da;
+    float l1, l2, ln, fm, slide_k;
+    /* the knobs that move the filter: derive() sets the targets, the renderer glides to them (no zipper noise) */
+    float cut_t, cut_s, res_t, res_s, drv_t, drv_s, sm_k;
     float vint, vd1, vd2, vdc, vt1, vt2, vtc, vn1, vn2;   /* vintage: slow wander of both oscillators and the cutoff, and a new tuning for every note */
     pv_adsr_t amp, filt;
 };
@@ -122,9 +124,10 @@ static void derive(polivoks_bank_t *b)
 {
     const uint8_t *p = b->pot;
     float u;
-    b->cutoff = 40.0f * pv_exp2(p[POLIVOKS_CUTOFF] * (1.0f / 127.0f) * 9.0f);
-    u = 1.0f - p[POLIVOKS_RESO] * (1.0f / 127.0f);
-    b->k = 2.0f * u * u + 0.02f;                                         /* damping: ~2 (none) .. 0.02 (screaming) */
+    b->cut_t = p[POLIVOKS_CUTOFF] * (1.0f / 127.0f) * 9.0f;             /* octaves above 40 Hz */
+    b->res_t = p[POLIVOKS_RESO] * (1.0f / 127.0f);
+    b->drv_t = p[POLIVOKS_DRIVE] * (1.0f / 127.0f);
+    b->sm_k = 1.0f - pv_exp(-(float)CHUNK / (SR * 0.017f));              /* the knobs glide with a time constant of about 17 ms */
     b->envamt = p[POLIVOKS_ENVAMT] * (1.0f / 127.0f) * 6.0f;
     u = (p[POLIVOKS_DETUNE] - 64) * (1.0f / 63.0f);
     b->detune = (u < 0 ? -1.0f : 1.0f) * u * u * 5.0f;                   /* +-5 semitones (the original: at least +-4) */
@@ -144,10 +147,16 @@ static void derive(polivoks_bank_t *b)
     b->l2 = p[POLIVOKS_LEVEL2] * (1.0f / 127.0f);
     b->ln = p[POLIVOKS_NOISE] * (1.0f / 127.0f);
     u = p[POLIVOKS_FM] * (1.0f / 127.0f); b->fm = u * u * 3.0f;                              /* octaves per full-scale swing */
-    u = p[POLIVOKS_DRIVE] * (1.0f / 127.0f);
-    b->drive = 1.0f + 6.0f * u * u;                                      /* the mixer overloading the filter input */
-    b->bias = 0.3f * u;                                                  /* ... unevenly: even harmonics */
-    b->trim = 1.0f / (1.0f + 0.9f * u);
+}
+/* one step of a glide: a one-pole, settling exactly (no endless tail) */
+static inline void smooth(float *s, float t, float k)
+{
+    float d = t - *s;
+    *s = absf(d) < 1e-5f ? t : *s + d * k;
+}
+static void snap(polivoks_bank_t *b)                                     /* an idle voice has not been gliding: start from where the knobs are */
+{
+    b->cut_s = b->cut_t; b->res_s = b->res_t; b->drv_s = b->drv_t;
 }
 
 /* ---- notes: the lowest held key plays oscillator I and the highest oscillator II (duo), or the last key both (mono) ---- */
@@ -170,7 +179,7 @@ static void update(polivoks_bank_t *b, int trigger)
     if (b->nheld || (b->pot[POLIVOKS_GATE] && b->have)) {                /* gate: a key, or GATE holds the last note */
         if (trigger || !b->stage || b->stage == 3) {
             b->vn1 = noise(&b->rng) * 0.12f; b->vn2 = noise(&b->rng) * 0.12f;      /* (a vintage voice never lands twice on the same pitch) */
-            if (!b->stage) { b->pitch1 = b->target1; b->pitch2 = b->target2; b->s1 = b->s2 = 0.0f; b->env = b->fenv = 0.0f; }
+            if (!b->stage) { b->pitch1 = b->target1; b->pitch2 = b->target2; b->s1 = b->s2 = 0.0f; b->env = b->fenv = 0.0f; snap(b); }
             b->stage = b->fstage = 1;
         }
     } else if (b->stage) {
@@ -196,6 +205,7 @@ void polivoks_bank_init(polivoks_bank_t *b)
     for (unsigned i = 0; i < POLIVOKS_NPARAMS; ++i) b->pot[i] = parameters[i].def;
     b->rng = 0x2545f491u;
     derive(b);
+    snap(b);
 }
 void polivoks_bank_panic(polivoks_bank_t *b)
 {
@@ -277,7 +287,7 @@ unsigned polivoks_bank_render(polivoks_bank_t *b, int32_t *out)
     const unsigned loop_amp = loop & POLIVOKS_LOOP_AMP, loop_filter = loop & POLIVOKS_LOOP_FILTER;
     const float wheel = b->wheel * (1.0f / 127.0f) * 1.5f;               /* mod wheel: vibrato and filter wobble */
     const float bend = (float)b->bend * (1.0f / 65536.0f);
-    const float bias_sat = sat(b->bias), fm = b->fm;
+    const float fm = b->fm;
     static float acc[POLIVOKS_FRAMES];   /* audio interrupt only: kept off its stack */
     for (unsigned i = 0; i < POLIVOKS_FRAMES; ++i) acc[i] = 0.0f;
 
@@ -316,11 +326,17 @@ unsigned polivoks_bank_render(polivoks_bank_t *b, int32_t *out)
         float inc1 = clampf(8.175799f * pv_exp2(s1 * (1.0f / 12.0f)) * (1.0f / SR), 1e-5f, 0.45f);
         float inc2 = clampf(8.175799f * pv_exp2(s2 * (1.0f / 12.0f)) * (1.0f / SR), 1e-5f, 0.45f);
         /* the filter: its cutoff follows its envelope and the modulator, never the keys */
-        float fc = b->cutoff * pv_exp2(b->envamt * b->fenv + lfo * (b->df + wheel) + vcut);
-        float g = warp(clampf(fc, 20.0f, 16000.0f)), k = b->k;
+        smooth(&b->cut_s, b->cut_t, b->sm_k); smooth(&b->res_s, b->res_t, b->sm_k); smooth(&b->drv_s, b->drv_t, b->sm_k);
+        float fc = 40.0f * pv_exp2(b->cut_s) * pv_exp2(b->envamt * b->fenv + lfo * (b->df + wheel) + vcut);
+        float u = 1.0f - b->res_s, k = 2.0f * u * u + 0.02f;             /* damping: ~2 (none) .. 0.02 (screaming) */
+        float g = warp(clampf(fc, 20.0f, 16000.0f));
         float h = 1.0f / (1.0f + k * g + g * g);
+        u = b->drv_s;
+        const float drive = 1.0f + 6.0f * u * u;                         /* the mixer overloading the filter input */
+        const float bias = 0.3f * u;                                     /* ... unevenly: even harmonics */
+        const float bias_sat = sat(bias), trim = 1.0f / (1.0f + 0.9f * u);
         float tremolo = 1.0f - b->da * 0.5f * (1.0f + lfo);
-        float level = 0.5f * Q23 * 0.95f * b->trim * tremolo;   /* (the overdriven mixer loses level: make it up) */
+        float level = 0.5f * Q23 * 0.95f * trim * tremolo;   /* (the overdriven mixer loses level: make it up) */
         for (unsigned i = 0; i < CHUNK; ++i) {
             env_step(&b->env, &b->stage, &b->amp, loop_amp);
             env_step(&b->fenv, &b->fstage, &b->filt, loop_filter);
@@ -329,7 +345,7 @@ unsigned polivoks_bank_render(polivoks_bank_t *b, int32_t *out)
             float o1 = osc(&b->ph1, i1, wave1);
             float in = 0.55f * (b->l1 * o1 + b->l2 * o2);
             if (b->ln > 0.0f) in += 0.5f * b->ln * noise(&b->rng);
-            in = sat(in * b->drive + b->bias) - bias_sat;                /* the mixer driving the filter, unevenly */
+            in = sat(in * drive + bias) - bias_sat;                      /* the mixer driving the filter, unevenly */
             /* two-integrator state-variable filter; the integrator saturates like the original's core */
             float hp = (in - (k + g) * b->s1 - b->s2) * h;
             float bp = g * hp + b->s1;
